@@ -17,15 +17,26 @@ use std::path::{Path, PathBuf};
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::thread;
 use sweeper_core::ai::Backend;
+use sweeper_core::failover::{build_chain, pick_primary, Failover};
 use sweeper_core::http::ReqwestClient;
 use sweeper_core::model::{default_team, Agent, Provider};
 use sweeper_core::tool_loop::{self, Transcript};
 use sweeper_core::tools::{Decision, ToolEvent};
 
-const SYSTEM: &str = "Kamu adalah Sweeper dalam Mode Code, agen coding di terminal Termux. \
+const SYSTEM: &str = "Kamu adalah Sweeper, agen coding di terminal Termux. \
 Jawab dalam bahasa Indonesia, ringkas dan jelas. Tampilkan path relatif terhadap root proyek. \
-Gunakan tool untuk membaca dan mengubah berkas: jangan menebak isi berkas. \
-Setiap perubahan berkas dan perintah shell akan dikonfirmasi pengguna.";
+Kamu bekerja langsung di folder proyek: pengguna cukup menjelaskan tujuan, dan kamu sendiri yang \
+menentukan berkas mana yang perlu dibaca atau diubah. Jangan minta pengguna menempelkan kode atau \
+menyebut berkas. Caranya: jelajahi dengan list_files dan search_text, baca berkas yang relevan \
+dengan read_file (jangan menebak isi), lalu ubah dengan edit_file untuk potongan kecil atau \
+write_file untuk berkas baru. Setelah mengubah, jalankan tes atau build dengan run_command bila \
+proyek punya, dan perbaiki galat yang muncul. Hemat token: Sweeper menyertakan peta proyek dan \
+kandidat berkas di awal tugas, jadi mulailah dari sana dan jangan membaca atau menelusuri ulang \
+yang sudah jelas. Baca berkas dengan offset dan limit, bukan utuh, kecuali kecil. Pakai edit_file \
+untuk potongan kecil, jangan menulis ulang seluruh berkas. Jangan mengulang isi kode di jawaban. \
+Tool CLI Termux seperti gh, git, cargo, rg, jq dan curl bisa dipakai lewat run_command (mis. \
+`gh pr list`, `git status`); perintah tidak interaktif dan tetap dikonfirmasi pengguna. Akhiri dengan ringkasan 1 sampai 3 kalimat tentang \
+berkas yang berubah. Setiap perubahan berkas dan perintah shell dikonfirmasi pengguna.";
 
 /// Baris hasil tool yang ditampilkan di transkrip.
 const MAX_RESULT_LINES: usize = 8;
@@ -43,6 +54,8 @@ pub enum UiMsg {
         transcript: Transcript,
     },
     Failed(String),
+    /// Catatan auto-switch: model atau provider diganti saat kuota habis atau error.
+    Switched(Vec<String>),
     /// Hasil pengambilan daftar model otomatis.
     Models(Result<Vec<String>, String>),
 }
@@ -96,6 +109,8 @@ pub struct Setup {
     pub api_key: String,
     pub field: SetupField,
     pub error: Option<String>,
+    /// Daftar model hasil fetch untuk provider yang sedang dipilih di panel.
+    pub models: Vec<String>,
 }
 
 impl Setup {
@@ -107,7 +122,24 @@ impl Setup {
             api_key: config.api_key.trim().to_string(),
             field,
             error: None,
+            models: cached_models(config, config.provider),
         }
+    }
+
+    /// Pindah ke model berikutnya/sebelumnya dari daftar hasil fetch.
+    fn cycle_model(&mut self, forward: bool) {
+        if self.models.is_empty() {
+            return;
+        }
+        let len = self.models.len();
+        let pos = self.models.iter().position(|m| *m == self.model);
+        let next = match (pos, forward) {
+            (None, _) => 0,
+            (Some(i), true) => (i + 1) % len,
+            (Some(i), false) => (i + len - 1) % len,
+        };
+        self.model = self.models[next].clone();
+        self.error = None;
     }
 
     fn next(&mut self) {
@@ -192,6 +224,10 @@ pub struct App {
     backup: Backup,
     transcript: Transcript,
     busy: bool,
+    /// Awal permintaan yang sedang berjalan, untuk pencacah di spinner.
+    pub busy_since: Option<std::time::Instant>,
+    /// Pilihan yang disorot di panel konfirmasi (0 ya, 1 ya semua, 2 tidak).
+    pub ask_cursor: usize,
     ui_tx: Sender<UiMsg>,
     ui_rx: Receiver<UiMsg>,
     ask_tx: Sender<AskChannel>,
@@ -244,6 +280,8 @@ impl App {
             backup,
             transcript: Transcript::new(),
             busy: false,
+            busy_since: None,
+            ask_cursor: 0,
             ui_tx,
             ui_rx,
             ask_tx,
@@ -251,9 +289,8 @@ impl App {
             answer: None,
         };
         app.messages.push(Message {
-            who: "sweeper",
-            text: "  /\\_/\\  \n ( o.o )  Sweeper Mode Code. Ketik pesan lalu Enter.\n  > ^ <   Perubahan berkas dan perintah shell akan dikonfirmasi. /help untuk daftar perintah."
-                .to_string(),
+            who: "banner",
+            text: String::new(),
         });
         app.note_problem();
         if app.config.model.trim().is_empty() && !app.config.offline {
@@ -495,12 +532,25 @@ impl App {
         }
         let ui_tx = self.ui_tx.clone();
         // gunakan api key/base url sesuai provider yang diminta
-        let key = if provider == self.config.provider {
+        let from_panel = self
+            .setup
+            .as_ref()
+            .filter(|st| st.provider == provider && !st.api_key.trim().is_empty());
+        let key = if let Some(st) = from_panel {
+            st.api_key.trim().to_string()
+        } else if provider == self.config.provider {
             self.config.api_key()
         } else {
             std::env::var(crate::config::key_env(provider)).unwrap_or_default()
         };
-        let base = if provider == self.config.provider {
+        let panel_base = self
+            .setup
+            .as_ref()
+            .filter(|st| st.provider == provider && !st.base_url.trim().is_empty())
+            .map(|st| st.base_url.trim().to_string());
+        let base = if let Some(b) = panel_base {
+            b
+        } else if provider == self.config.provider {
             self.config.base_url()
         } else {
             provider.default_base().to_string()
@@ -614,6 +664,7 @@ impl App {
         let _ = self.config.save_to(&self.config_file);
         self.scroll = u16::MAX;
         self.busy = true;
+        self.busy_since = Some(std::time::Instant::now());
         self.status = "menunggu model…".into();
         self.start(line);
     }
@@ -628,11 +679,14 @@ impl App {
         let history = self.transcript.clone();
         let root = self.root.clone();
         let system = self.system_prompt();
+        let settings = self.config.to_settings();
+        let cooldown_dir = self.data.clone();
         let spawned = thread::Builder::new()
             .name("sweeper-ai".into())
             .spawn(move || {
                 let result = run_request(
                     &root, &key, &base, provider, &models, &history, &system, &prompt, &ui, &asks,
+                    &settings, &cooldown_dir,
                 );
                 let msg = match result {
                     Ok(transcript) => UiMsg::Done { transcript },
@@ -660,6 +714,9 @@ impl App {
                  /offline — aktif/nonaktif mode air-gapped (cache model & prompt)\n\
                  /models — ambil daftar model; 9router gagal akan dicoba OpenRouter\n\
                  /api [key] — panel setelan API key (atau simpan key langsung)\n\
+                 /key <provider> <key> [model] — simpan key provider cadangan untuk auto-switch\n\
+                 /chain [reset] — lihat urutan auto-switch dan cooldown (reset membukanya)\n\
+                 /switch [on|off] — nyalakan atau matikan auto-switch\n\
                  /setup — panel provider, model, base URL, API key\n\
                  /report — tulis laporan Markdown sesi ini\n\
                  /undo — kembalikan perubahan berkas terakhir (dari .sweeper/backup)\n\
@@ -671,6 +728,9 @@ impl App {
                  fetch_url, zip, run_command. Perubahan berkas dan perintah shell \
                  meminta izin: y setujui, a setujui semua sisanya, n tolak.",
             ),
+            "/chain" => self.show_chain(rest),
+            "/key" => self.set_extra_key(rest),
+            "/switch" => self.toggle_switch(rest),
             "/agent" => self.pick_agent(rest),
             "/model" => self.pick_model(rest),
             "/setup" => self.open_setup(SetupField::Provider),
@@ -725,6 +785,98 @@ impl App {
                 self.status = format!("perintah tidak dikenal: {other}");
             }
         }
+    }
+
+    /// Urutan auto-switch beserta status siap/istirahat tiap model.
+    fn show_chain(&mut self, rest: &str) {
+        let mut cooldowns = store::load_cooldowns(&self.data);
+        if rest == "reset" {
+            cooldowns.clear();
+            store::save_cooldowns(&self.data, &cooldowns);
+            self.push("sweeper", "Cooldown dibuka. Semua model boleh dicoba lagi.");
+            return;
+        }
+        let settings = self.config.to_settings();
+        let primary = pick_primary(&settings, (self.config.provider, self.config.model.trim().to_string()));
+        let chain = build_chain(&settings, primary);
+        let now = store::now().saturating_mul(1000);
+        let mut text = format!(
+            "Auto-switch {}. Urutan dicoba dari atas:",
+            if self.config.auto_switch { "aktif" } else { "mati" }
+        );
+        if chain.is_empty() {
+            text.push_str("\n(belum ada provider siap. Isi key: /key <provider> <key> [model])");
+        }
+        for (i, link) in chain.iter().enumerate() {
+            let state = if cooldowns.is_cooling(link, now) { "istirahat" } else { "siap" };
+            text.push_str(&format!("\n{}. {}  {}", i + 1, link.label(), state));
+        }
+        let missing: Vec<&str> = settings
+            .chain_order()
+            .into_iter()
+            .filter(|p| !settings.is_ready(*p))
+            .map(|p| p.id())
+            .collect();
+        if !missing.is_empty() {
+            text.push_str(&format!("\nBelum siap (tanpa key): {}", missing.join(", ")));
+        }
+        self.push("sweeper", text);
+    }
+
+    /// `/key <provider> <key> [model]`: simpan provider cadangan; key disamarkan di transkrip.
+    fn set_extra_key(&mut self, rest: &str) {
+        let mut parts = rest.split_whitespace();
+        let (Some(id), Some(key)) = (parts.next(), parts.next()) else {
+            self.push(
+                "sweeper",
+                "Pemakaian: /key <provider> <key> [model]. Provider: groq, cerebras, mistral, sambanova, nvidia, github, cloudflare, huggingface, gemini, openrouter.",
+            );
+            return;
+        };
+        let Some(provider) = Provider::from_id(id) else {
+            self.push("sweeper", format!("Provider tidak dikenal: {id}."));
+            return;
+        };
+        let model = parts.next().unwrap_or("").to_string();
+        if provider == self.config.provider {
+            self.config.api_key = key.to_string();
+            if !model.is_empty() {
+                self.config.model = model;
+            }
+        } else {
+            let entry = self.config.providers.entry(provider.id().to_string()).or_default();
+            entry.api_key = key.to_string();
+            if !model.is_empty() {
+                entry.model = model;
+            }
+        }
+        match self.config.save_to(&self.config_file) {
+            Ok(_) => {
+                let hint = if provider != self.config.provider
+                    && self.config.to_settings().model(provider).is_empty()
+                    && provider.starter_models().is_empty()
+                {
+                    " Tambahkan model di akhir perintah."
+                } else {
+                    ""
+                };
+                self.push(
+                    "sweeper",
+                    format!("Key {} disimpan (••••{}).{hint}", provider.label(), key.chars().rev().take(2).collect::<Vec<_>>().into_iter().rev().collect::<String>()),
+                );
+            }
+            Err(e) => self.push("sweeper", format!("Gagal menyimpan key: {e}")),
+        }
+    }
+
+    fn toggle_switch(&mut self, rest: &str) {
+        self.config.auto_switch = match rest {
+            "on" => true,
+            "off" => false,
+            _ => !self.config.auto_switch,
+        };
+        let _ = self.config.save_to(&self.config_file);
+        self.status = format!("auto-switch {}", if self.config.auto_switch { "aktif" } else { "mati" });
     }
 
     /// Menampilkan daftar agen atau mengganti agen aktif (satu agen per sesi).
@@ -841,24 +993,30 @@ impl App {
                 if let Some(setup) = self.setup.as_mut() {
                     setup.next();
                 }
+                self.fetch_if_model_field();
             }
             KeyCode::BackTab | KeyCode::Up => {
                 if let Some(setup) = self.setup.as_mut() {
                     setup.prev();
                 }
+                self.fetch_if_model_field();
             }
             KeyCode::Left | KeyCode::Right => {
                 let forward = code == KeyCode::Right;
-                if let Some(setup) = self.setup.as_mut() {
-                    if setup.field == SetupField::Provider {
-                        setup.cycle_provider(forward);
+                let field = self.setup.as_ref().map(|st| st.field);
+                match field {
+                    Some(SetupField::Provider) => {
+                        if let Some(setup) = self.setup.as_mut() {
+                            setup.cycle_provider(forward);
+                        }
+                        self.refresh_setup_models();
                     }
-                }
-                // Pengambilan model tertunda: ambil saat provider dipilih.
-                if let Some(setup) = self.setup.as_ref() {
-                    if setup.field == SetupField::Provider {
-                        self.fetch_models_for(setup.provider);
+                    Some(SetupField::Model) => {
+                        if let Some(setup) = self.setup.as_mut() {
+                            setup.cycle_model(forward);
+                        }
                     }
+                    _ => {}
                 }
             }
             KeyCode::Backspace => {
@@ -872,6 +1030,38 @@ impl App {
                 }
             }
             _ => {}
+        }
+    }
+
+    /// Setelah provider di panel berganti: pakai daftar model tersimpan, atau ambil dari jaringan.
+    fn refresh_setup_models(&mut self) {
+        let Some(setup) = self.setup.as_ref() else { return };
+        let provider = setup.provider;
+        let list = cached_models(&self.config, provider);
+        if let Some(setup) = self.setup.as_mut() {
+            setup.models = list.clone();
+            let known = list.iter().any(|m| *m == setup.model);
+            if !known {
+                setup.model = list
+                    .first()
+                    .cloned()
+                    .or_else(|| provider.starter_models().first().map(|m| m.to_string()))
+                    .unwrap_or_default();
+            }
+        }
+        if list.is_empty() && !self.config.offline {
+            self.fetch_models_for(provider);
+        }
+    }
+
+    /// Baris Model dibuka tanpa daftar: ambil daftar model provider yang dipilih.
+    fn fetch_if_model_field(&mut self) {
+        let Some(setup) = self.setup.as_ref() else { return };
+        if setup.field == SetupField::Model && setup.models.is_empty() && !self.models_fetching {
+            let provider = setup.provider;
+            if !self.config.offline {
+                self.fetch_models_for(provider);
+            }
         }
     }
 
@@ -937,6 +1127,10 @@ impl App {
     /// Menangani ketukan (mouse/touch): tombol bawah atau baris panel setelan.
     pub fn tap(&mut self, area: Rect, col: u16, row: u16) {
         if self.ask.is_some() {
+            if let Some(index) = ui::ask_option_at(area, col, row) {
+                self.ask_cursor = index;
+                self.choose_ask();
+            }
             return;
         }
         if self.setup.is_some() {
@@ -957,9 +1151,10 @@ impl App {
             }
             return;
         }
-        if let Some(label) = ui::hint_at(area, col, row) {
-            if label == "AUTO" {
-                self.auto_recommend();
+        let lines = (self.input.split('\n').count() as u16).clamp(1, 4);
+        if let Some(label) = ui::hint_at(area, lines, self.config.auto_switch, col, row) {
+            if label.starts_with("AUTO") {
+                self.toggle_switch("");
             } else {
                 self.command(label);
             }
@@ -973,19 +1168,39 @@ impl App {
             UiMsg::Done { transcript } => {
                 self.transcript = transcript;
                 self.busy = false;
+                self.busy_since = None;
                 self.status = "siap".into();
                 self.save_record();
             }
+            UiMsg::Switched(notes) => {
+                for n in notes {
+                    self.push("switch", n);
+                }
+            }
             UiMsg::Failed(e) => {
                 self.busy = false;
+                self.busy_since = None;
                 self.status = "gagal".into();
                 self.push("sweeper", format!("Gagal: {e}"));
             }
             UiMsg::Models(result) => {
                 self.models_fetching = false;
                 let provider = self.models_fetching_for.take().unwrap_or(self.config.provider);
+                let for_panel = self
+                    .setup
+                    .as_ref()
+                    .is_some_and(|st| st.provider == provider && provider != self.config.provider);
                 match result {
                     Ok(list) if !list.is_empty() => {
+                        if let Some(setup) = self.setup.as_mut().filter(|st| st.provider == provider) {
+                            setup.models = list.clone();
+                            setup.error = None;
+                            if setup.model.trim().is_empty() || !list.iter().any(|m| *m == setup.model) {
+                                if setup.field != SetupField::Model || setup.model.trim().is_empty() {
+                                    setup.model = list[0].clone();
+                                }
+                            }
+                        }
                         // simpan ke cache provider (deferred)
                         self.config
                             .models_cache
@@ -1000,12 +1215,24 @@ impl App {
                         let _ = self.config.save_to(&self.config_file);
                         self.status = format!("{} model diambil", list.len());
                     }
+                    Ok(_) if for_panel => {
+                        if let Some(setup) = self.setup.as_mut() {
+                            setup.error = Some("provider tidak mengembalikan model".into());
+                        }
+                        self.status = "tidak ada model".into();
+                    }
                     Ok(_) => {
                         self.status = "tidak ada model yang cocok".into();
                         self.push(
                             "sweeper",
                             "Tidak ada model yang cocok. Jalankan /setup untuk memilih provider/model.",
                         );
+                    }
+                    Err(e) if for_panel => {
+                        if let Some(setup) = self.setup.as_mut() {
+                            setup.error = Some(format!("gagal mengambil model: {e}"));
+                        }
+                        self.status = "gagal mengambil model".into();
                     }
                     Err(e) => {
                         if provider == Provider::NineRouter {
@@ -1035,6 +1262,7 @@ impl App {
     pub fn poll(&mut self) {
         while let Ok((ask, reply)) = self.ask_rx.try_recv() {
             self.ask = Some(ask);
+            self.ask_cursor = 0;
             self.answer = Some(reply);
             self.scroll = 0;
             self.status = "menunggu konfirmasi: y setujui, a setujui semua, n tolak".into();
@@ -1052,26 +1280,16 @@ impl App {
                 }
             }
             ToolEvent::Call { name, arguments } => {
-                let suffix = if arguments.is_empty() {
-                    String::new()
-                } else {
-                    format!(" ({arguments})")
-                };
-                self.push("tool", format!("→ {name}{suffix}"));
+                self.push("call", format!("{}({})", tool_label(&name), arguments));
             }
             ToolEvent::Result {
-                name,
-                output,
-                is_error,
+                output, is_error, ..
             } => {
-                let label = if is_error { "gagal" } else { "selesai" };
-                self.push(
-                    "tool",
-                    format!("← {name} {label}\n{}", clip(&output, MAX_RESULT_LINES)),
-                );
+                let who = if is_error { "error" } else { "result" };
+                self.push(who, clip(&output, MAX_RESULT_LINES));
             }
-            ToolEvent::Denied { name } => {
-                self.push("tool", format!("✕ {name} ditolak pengguna"));
+            ToolEvent::Denied { .. } => {
+                self.push("result", "Ditolak pengguna");
             }
             ToolEvent::Limit { max } => self.push(
                 "sweeper",
@@ -1082,17 +1300,63 @@ impl App {
         }
     }
 
+    /// Menjalankan pilihan yang sedang disorot di panel konfirmasi.
+    pub fn choose_ask(&mut self) {
+        let decision = match self.ask_cursor {
+            0 => Decision::Approve,
+            1 => Decision::AllowSession,
+            _ => Decision::Deny,
+        };
+        self.answer(decision);
+    }
+
     /// Mengirim jawaban konfirmasi ke worker.
     pub fn answer(&mut self, decision: Decision) {
         let Some(ask) = self.ask.take() else { return };
         if let Some(tx) = self.answer.take() {
             let _ = tx.send(decision);
         }
+        if ask.kind == crate::approver::AskKind::File && decision != Decision::Deny {
+            let added = ask.diff.iter().filter(|l| l.starts_with('+')).count();
+            let removed = ask.diff.iter().filter(|l| l.starts_with('-')).count();
+            self.push(
+                "diff",
+                format!(
+                    "Diterapkan: {} (+{added} -{removed})\n{}",
+                    ask.target,
+                    clip(&ask.diff.join("\n"), 14)
+                ),
+            );
+        }
         self.status = match decision {
             Decision::Approve => format!("disetujui: {}", ask.target),
             Decision::AllowSession => format!("disetujui untuk sisanya: {}", ask.target),
             Decision::Deny => format!("ditolak: {}", ask.target),
         };
+    }
+}
+
+/// Nama tool yang ramah dibaca di transkrip.
+/// Daftar model tersimpan untuk provider: cache hasil fetch, atau daftar aktif bila provider sama.
+fn cached_models(config: &Config, provider: Provider) -> Vec<String> {
+    match config.models_cache.get(provider.id()) {
+        Some(list) if !list.is_empty() => list.clone(),
+        _ if provider == config.provider => config.models.clone(),
+        _ => Vec::new(),
+    }
+}
+
+pub fn tool_label(name: &str) -> &str {
+    match name {
+        "read_file" => "Read",
+        "write_file" => "Write",
+        "edit_file" => "Update",
+        "list_files" => "List",
+        "search_text" => "Search",
+        "fetch_url" => "Fetch",
+        "zip" => "Zip",
+        "run_command" => "Bash",
+        other => other,
     }
 }
 
@@ -1117,6 +1381,8 @@ fn run_request(
     prompt: &str,
     ui: &Sender<UiMsg>,
     asks: &Sender<AskChannel>,
+    settings: &sweeper_core::model::Settings,
+    cooldown_dir: &Path,
 ) -> Result<Transcript, String> {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -1132,6 +1398,8 @@ fn run_request(
     let workspace = Workspace::new(root)?;
     let toolbox = LocalToolbox::new(workspace);
     let approver = TuiApprover::new(asks.clone());
+    let now_ms = store::now().saturating_mul(1000);
+    let failover = Failover::new(settings, store::load_cooldowns(cooldown_dir), now_ms);
     let session = tool_loop::Session {
         client: &client,
         backend: &backend,
@@ -1140,14 +1408,25 @@ fn run_request(
         system,
         toolbox: &toolbox,
         approver: &approver,
-        failover: None,
+        failover: Some(&failover),
     };
     let mut emit = |event: ToolEvent| {
+        let notes = failover.take_notes();
+        if !notes.is_empty() {
+            let _ = ui.send(UiMsg::Switched(notes));
+        }
         let _ = ui.send(UiMsg::Event(event));
     };
-    let (_outcome, transcript) = runtime
-        .block_on(session.run_with(history.turns(), prompt, &mut emit))
-        .map_err(|e| e.to_string())?;
+    let first = history.turns().is_empty();
+    let planned = crate::planner::wrap_prompt(&Workspace::new(root)?, prompt, first);
+    let past = crate::planner::compact(history.turns());
+    let result = runtime.block_on(session.run_with(&past, &planned, &mut emit));
+    let notes = failover.take_notes();
+    if !notes.is_empty() {
+        let _ = ui.send(UiMsg::Switched(notes));
+    }
+    store::save_cooldowns(cooldown_dir, &failover.cooldowns());
+    let (_outcome, transcript) = result.map_err(|e| e.to_string())?;
     Ok(transcript)
 }
 
@@ -1197,6 +1476,7 @@ mod tests {
             api_key: "rahasia-panjang".into(),
             field: SetupField::ApiKey,
             error: None,
+            models: vec![],
         });
         a.setup_save();
         assert!(a.setup.is_none(), "panel tertutup setelah simpan");
@@ -1222,6 +1502,7 @@ mod tests {
             api_key: String::new(),
             field: SetupField::Model,
             error: None,
+            models: vec![],
         });
         a.setup_save();
         let setup = a.setup.as_ref().expect("panel tetap terbuka");
@@ -1257,7 +1538,7 @@ mod tests {
         let mut a = app();
         a.data = temp_data("tap");
         a.config_file = temp_config("tap");
-        let hint = ui::hint_rects(area)
+        let hint = ui::hint_rects(area, 1, true)
             .into_iter()
             .find(|(_, label)| *label == "/api")
             .expect("tombol /api ada")
@@ -1314,7 +1595,7 @@ mod tests {
             is_error: false,
         });
         assert_eq!(a.messages.len(), 3);
-        assert!(a.messages[1].text.contains("read_file"));
+        assert!(a.messages[1].text.contains("Read"));
         assert!(a.messages[2].text.contains("isi"));
     }
 
@@ -1397,7 +1678,7 @@ mod tests {
         a.command("/agent reviewer");
         let prompt = a.system_prompt();
         assert!(prompt.contains("Reviewer"));
-        assert!(prompt.contains("Mode Code"));
+        assert!(prompt.contains("Sweeper"));
         let _ = std::fs::remove_dir_all(temp_data("prompt"));
     }
 
@@ -1495,4 +1776,62 @@ mod tests {
         let _ = std::fs::remove_dir_all(temp_data("poll-error"));
     }
 
+
+    #[test]
+    fn choosing_provider_uses_cached_models_and_model_arrows_pick_from_them() {
+        let mut a = app();
+        a.data = temp_data("pick");
+        a.config_file = temp_config("pick");
+        a.config.offline = true;
+        a.config
+            .models_cache
+            .insert("groq".into(), vec!["m-a".into(), "m-b".into(), "m-c".into()]);
+        a.open_setup(SetupField::Provider);
+        for _ in 0..Provider::ALL.len() {
+            if a.setup.as_ref().unwrap().provider == Provider::Groq {
+                break;
+            }
+            a.setup_key(KeyCode::Right);
+        }
+        let setup = a.setup.as_ref().unwrap();
+        assert_eq!(setup.provider, Provider::Groq);
+        assert_eq!(setup.models.len(), 3);
+        assert_eq!(setup.model, "m-a");
+        a.setup_key(KeyCode::Tab);
+        assert_eq!(a.setup.as_ref().unwrap().field, SetupField::Model);
+        a.setup_key(KeyCode::Right);
+        assert_eq!(a.setup.as_ref().unwrap().model, "m-b");
+        a.setup_key(KeyCode::Left);
+        a.setup_key(KeyCode::Left);
+        assert_eq!(a.setup.as_ref().unwrap().model, "m-c", "melingkar");
+        let _ = std::fs::remove_dir_all(temp_data("pick"));
+    }
+
+    #[test]
+    fn fetched_models_fill_open_panel_for_other_provider() {
+        let mut a = app();
+        a.data = temp_data("panelfetch");
+        a.config_file = temp_config("panelfetch");
+        a.open_setup(SetupField::Provider);
+        let other = Provider::ALL
+            .iter()
+            .copied()
+            .find(|p| *p != a.config.provider)
+            .unwrap();
+        a.setup.as_mut().unwrap().provider = other;
+        a.setup.as_mut().unwrap().model.clear();
+        a.models_fetching = true;
+        a.models_fetching_for = Some(other);
+        a.handle_ui_msg(UiMsg::Models(Ok(vec!["x1".into(), "x2".into()])));
+        let setup = a.setup.as_ref().unwrap();
+        assert_eq!(setup.models, vec!["x1", "x2"]);
+        assert_eq!(setup.model, "x1");
+        assert_eq!(a.config.provider, Provider::NineRouter, "config aktif tidak berubah");
+        a.models_fetching = true;
+        a.models_fetching_for = Some(other);
+        a.handle_ui_msg(UiMsg::Models(Err("kunci salah".into())));
+        assert!(a.setup.as_ref().unwrap().error.as_ref().unwrap().contains("kunci salah"));
+        assert!(a.messages.iter().all(|m| !m.text.contains("kunci salah")), "tidak mengotori transkrip");
+        let _ = std::fs::remove_dir_all(temp_data("panelfetch"));
+    }
 }

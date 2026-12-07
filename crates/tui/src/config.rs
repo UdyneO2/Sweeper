@@ -6,7 +6,21 @@
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::{Path, PathBuf};
-use sweeper_core::model::Provider;
+use sweeper_core::model::{Provider, Settings};
+
+/// Provider cadangan untuk auto-switch (selain provider utama).
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Extra {
+    pub api_key: String,
+    pub model: String,
+    /// Kosong berarti bawaan provider.
+    pub base_url: String,
+}
+
+fn yes() -> bool {
+    true
+}
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
@@ -28,6 +42,15 @@ pub struct Config {
     /// Cache prompt terakhir (untuk mode offline/air-gapped).
     #[serde(default)]
     pub prompt_cache: String,
+    /// Pindah otomatis ke provider/model lain saat kuota habis atau error.
+    #[serde(default = "yes")]
+    pub auto_switch: bool,
+    /// Provider cadangan (id provider -> key dan model). Env `SWEEPER_<ID>_KEY` juga dipakai.
+    #[serde(default)]
+    pub providers: std::collections::BTreeMap<String, Extra>,
+    /// Urutan failover; yang tidak tercantum mengikuti urutan bawaan.
+    #[serde(default)]
+    pub chain: Vec<Provider>,
     /// Folder proyek; kosong berarti folder kerja saat ini.
     pub root: String,
 }
@@ -43,6 +66,9 @@ impl Default for Config {
             models_cache: std::collections::BTreeMap::new(),
             offline: false,
             prompt_cache: String::new(),
+            auto_switch: true,
+            providers: std::collections::BTreeMap::new(),
+            chain: vec![],
             root: String::new(),
         }
     }
@@ -138,6 +164,42 @@ impl Config {
         }
     }
 
+    /// Pengaturan inti untuk failover: provider utama, provider cadangan, dan key dari env.
+    pub fn to_settings(&self) -> Settings {
+        let mut s = Settings::default();
+        s.provider = self.provider;
+        s.auto_switch = self.auto_switch;
+        if !self.chain.is_empty() {
+            s.chain = self.chain.clone();
+        }
+        for (id, extra) in &self.providers {
+            if let Some(p) = Provider::from_id(id) {
+                let c = s.config_mut(p);
+                c.api_key = extra.api_key.trim().to_string();
+                c.model = extra.model.trim().to_string();
+                c.base_url = extra.base_url.trim().to_string();
+            }
+        }
+        for p in Provider::ALL {
+            if let Ok(v) = std::env::var(key_env(p)) {
+                if !v.trim().is_empty() {
+                    s.config_mut(p).api_key = v.trim().to_string();
+                }
+            }
+            if let Some(list) = self.models_cache.get(p.id()) {
+                s.config_mut(p).models = list.clone();
+            }
+        }
+        let main = s.config_mut(self.provider);
+        main.api_key = self.api_key();
+        main.model = self.model.trim().to_string();
+        main.base_url = self.base_url.trim().to_string();
+        if !self.models.is_empty() {
+            main.models = self.models.clone();
+        }
+        s
+    }
+
     /// Model utama diikuti cadangan, sama seperti fallback di aplikasi.
     /// Jika daftar aktif kosong, pakai cache provider yang sesuai (pengambilan tertunda).
     pub fn models(&self) -> Vec<String> {
@@ -183,6 +245,33 @@ mod tests {
             c.models(),
             vec!["utama".to_string(), "cadangan".to_string()]
         );
+    }
+
+    #[test]
+    fn settings_merge_main_extras_and_env() {
+        let mut c = Config::default();
+        c.provider = Provider::Groq;
+        c.api_key = "gk".into();
+        c.model = "llama-x".into();
+        c.providers.insert(
+            "cerebras".into(),
+            Extra { api_key: "ck".into(), model: "gpt-oss-120b".into(), base_url: String::new() },
+        );
+        let s = c.to_settings();
+        assert_eq!(s.provider, Provider::Groq);
+        assert_eq!(s.model(Provider::Groq), "llama-x");
+        assert_eq!(s.api_key(Provider::Cerebras), "ck");
+        assert!(s.is_ready(Provider::Cerebras));
+        assert!(s.auto_switch);
+        let chain = sweeper_core::failover::build_chain(&s, Some((Provider::Groq, "llama-x".into())));
+        assert!(chain.iter().any(|l| l.provider == Provider::Cerebras));
+    }
+
+    #[test]
+    fn old_config_without_new_fields_still_loads() {
+        let c: Config = serde_json::from_str(r#"{"provider":"gemini","model":"m"}"#).unwrap();
+        assert!(c.auto_switch);
+        assert!(c.providers.is_empty());
     }
 
     #[test]

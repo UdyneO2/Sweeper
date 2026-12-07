@@ -10,6 +10,7 @@ mod approver;
 mod backup;
 mod config;
 mod diff;
+mod planner;
 mod store;
 mod toolbox;
 mod ui;
@@ -32,28 +33,37 @@ use std::time::Duration;
 use sweeper_core::tools::Decision;
 
 const HELP: &str = "\
-sweeper — Mode Code di terminal
+sweeper: agen coding di terminal
+
+Cukup tulis tujuanmu. Sweeper memilih berkas sendiri, mengubahnya di folder proyek,
+lalu menjalankan tes. Sebelum model dipanggil, perencana lokal menyusun peta proyek dan
+kandidat berkas supaya token input dan output tetap kecil.
 
 Pemakaian:
   sweeper [--root DIR]   buka TUI di folder proyek (bawaan: folder saat ini)
   sweeper init           buat config 0600 di ~/.config/sweeper/config.json
   sweeper config         tampilkan path dan isi config (API key disamarkan)
 
-Env yang menimpa API key:
-  SWEEPER_GEMINI_KEY, SWEEPER_OPENROUTER_KEY, SWEEPER_NINEROUTER_KEY
+Env yang menimpa API key: SWEEPER_<PROVIDER>_KEY, mis. SWEEPER_GROQ_KEY,
+SWEEPER_CEREBRAS_KEY, SWEEPER_GEMINI_KEY, SWEEPER_OPENROUTER_KEY.
 
 Di dalam TUI:
   Enter kirim, PageUp/PageDown gulir, Ctrl+C keluar.
-  Perubahan berkas dan perintah shell dikonfirmasi:
+  Perubahan berkas dan perintah shell dikonfirmasi: panah + Enter, atau
   y setujui, a setujui semua sisanya, n tolak.
-  /agent [id] ganti agen aktif, /model [nama] panel setelan atau ganti model sesi ini.
-  /models ambil daftar model (9router gagal akan dicoba OpenRouter), /api [key] panel setelan API key.
-  /setup panel provider+model+API key.
-  /report menulis laporan Markdown, /undo mengembalikan perubahan berkas
-  terakhir dari .sweeper/backup.
+  /switch [on|off]       auto-switch provider saat kuota habis
+  /chain [reset]         lihat rantai provider dan cooldown-nya
+  /key <provider> <key> [model]   tambah provider cadangan
+  /agent [id], /model [nama], /models, /api [key], /setup
+  Di /setup: ←/→ pada Provider mengambil daftar model, ←/→ pada Model memilihnya.
+  Tombol AUTO ON/OFF di footer mengganti auto-switch.
+  /report menulis laporan Markdown, /undo mengembalikan perubahan berkas terakhir.
 
-Sentuh (Termux): ketuk tombol [/model] [/api] [/help] di bawah layar, geser
-untuk menggulir, ketuk baris panel setelan untuk memilih.
+Tool Termux: model bisa memakai gh, git, cargo, rg, jq, curl dan lainnya lewat
+perintah shell. Perintah tidak interaktif dan selalu minta konfirmasi.
+
+Sentuh (Termux): ketuk tombol di footer, geser untuk menggulir, ketuk pilihan
+pada panel konfirmasi.
 
 Sesi JSON dan laporan Markdown disimpan di ~/.local/share/sweeper/
 (sessions/ dan reports/); XDG_DATA_HOME dipakai bila absolut.";
@@ -146,6 +156,7 @@ fn show_config(cfg: &config::Config) -> io::Result<()> {
         format!("terisi ({} karakter)", key.chars().count())
     };
     println!("provider: {}", cfg.provider.id());
+    println!("auto-switch: {}", if cfg.auto_switch { "aktif" } else { "mati" });
     println!(
         "model: {}",
         if cfg.model.is_empty() {
@@ -249,11 +260,18 @@ fn handle_key(app: &mut App, key: KeyEvent) {
     }
     if app.ask.is_some() {
         match key.code {
-            KeyCode::Char('y') | KeyCode::Char('Y') | KeyCode::Enter => {
+            KeyCode::Char('y') | KeyCode::Char('Y') | KeyCode::Char('1') => {
                 app.answer(Decision::Approve)
             }
-            KeyCode::Char('a') | KeyCode::Char('A') => app.answer(Decision::AllowSession),
-            KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Esc => app.answer(Decision::Deny),
+            KeyCode::Char('a') | KeyCode::Char('A') | KeyCode::Char('2') => {
+                app.answer(Decision::AllowSession)
+            }
+            KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Char('3') | KeyCode::Esc => {
+                app.answer(Decision::Deny)
+            }
+            KeyCode::Enter => app.choose_ask(),
+            KeyCode::Up => app.ask_cursor = app.ask_cursor.saturating_sub(1),
+            KeyCode::Down => app.ask_cursor = (app.ask_cursor + 1).min(2),
             KeyCode::PageUp => app.scroll = app.scroll.saturating_sub(10),
             KeyCode::PageDown => app.scroll = app.scroll.saturating_add(10),
             _ => {}

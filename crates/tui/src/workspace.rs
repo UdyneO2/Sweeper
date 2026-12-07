@@ -248,7 +248,19 @@ impl Workspace {
         Ok(out)
     }
 
-    /// Menjalankan perintah shell di root dengan batas waktu.
+    /// PATH untuk perintah shell; di Termux `$PREFIX/bin` dipastikan ada supaya gh, git, dan
+/// pkg yang terpasang tetap ketemu walau Sweeper dijalankan dari luar shell login.
+fn termux_path() -> String {
+    let current = std::env::var("PATH").unwrap_or_default();
+    let prefix = std::env::var("PREFIX").unwrap_or_else(|_| "/data/data/com.termux/files/usr".into());
+    let bin = format!("{prefix}/bin");
+    if std::path::Path::new(&bin).is_dir() && !current.split(':').any(|p| p == bin) {
+        return format!("{bin}:{current}");
+    }
+    current
+}
+
+/// Menjalankan perintah shell di root dengan batas waktu.
     pub fn run(&self, command: &str, timeout: Duration) -> Result<String, String> {
         if command.trim().is_empty() {
             return Err("perintah kosong".into());
@@ -257,6 +269,13 @@ impl Workspace {
             .arg("-c")
             .arg(command)
             .current_dir(&self.root)
+            .env("PATH", Self::termux_path())
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .env("GH_PROMPT_DISABLED", "1")
+            .env("GH_NO_UPDATE_NOTIFIER", "1")
+            .env("PAGER", "cat")
+            .env("GIT_PAGER", "cat")
+            .env("NO_COLOR", "1")
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -687,6 +706,18 @@ mod tests {
             .contains("satu"));
         assert!(ws.zip_extract("../arsip.zip", "x").is_err());
         fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn run_disables_interactive_prompts_for_gh_and_git() {
+        let dir = std::env::temp_dir().join(format!("sweeper-env-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let ws = Workspace::new(&dir).unwrap();
+        let out = ws
+            .run("echo $GIT_TERMINAL_PROMPT $GH_PROMPT_DISABLED $PAGER", Duration::from_secs(5))
+            .unwrap();
+        assert!(out.contains("0 1 cat"), "{out}");
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

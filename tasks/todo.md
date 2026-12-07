@@ -47,3 +47,12 @@
 - [ ] Uji di HP: suara perangkat bahasa Indonesia, latih suara dari berkas audio (file chooser di WebView)
 - [ ] Uji di HP: Mode Mata layar penuh, tetap menyala, ketuk untuk mengetik
 - [ ] Verifikasi workflow Web (wasm) dan APK hijau setelah perubahan ini
+
+## Phase 7: TUI Termux (gaya Claude Code)
+- [x] UI satu kolom: banner, penanda ●/⎿, diff berwarna, kotak input, footer ketuk
+- [x] Panel konfirmasi bernomor (panah, Enter, 1/2/3, y/a/n, ketuk)
+- [x] AI memilih dan mengubah berkas sendiri dari prompt
+- [x] Auto-switch provider + /chain, /key, /switch
+- [x] Perencana lokal (peta proyek, kandidat berkas, pangkas riwayat) untuk hemat token
+- [x] Tool CLI Termux (gh, git, cargo, rg) lewat run_command, tanpa prompt interaktif
+- [ ] Uji di perangkat Termux nyata

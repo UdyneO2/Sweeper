@@ -49,6 +49,22 @@ pub fn udyne_data_dir() -> PathBuf {
     data_dir().join("udyne")
 }
 
+/// Cooldown failover yang bertahan antar sesi.
+pub fn load_cooldowns(dir: &Path) -> sweeper_core::failover::Cooldowns {
+    std::fs::read_to_string(dir.join("cooldowns.json"))
+        .ok()
+        .and_then(|t| serde_json::from_str(&t).ok())
+        .unwrap_or_default()
+}
+
+pub fn save_cooldowns(dir: &Path, c: &sweeper_core::failover::Cooldowns) {
+    if std::fs::create_dir_all(dir).is_ok() {
+        if let Ok(text) = serde_json::to_string(c) {
+            let _ = std::fs::write(dir.join("cooldowns.json"), text);
+        }
+    }
+}
+
 /// Detik epoch sekarang; 0 bila jam perangkat sebelum 1970.
 pub fn now() -> u64 {
     SystemTime::now()
