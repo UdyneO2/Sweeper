@@ -34,6 +34,7 @@ pub fn EyesView() -> Element {
     let mut st = use_context::<AppState>();
     let mut typing = use_signal(|| false);
     let mut input = use_signal(String::new);
+    let mut listening = use_signal(|| false);
 
     use_hook(voice::enter_immersive);
 
@@ -95,6 +96,32 @@ pub fn EyesView() -> Element {
         });
     };
 
+    // Input suara: dengarkan sekali, lalu kirim transkripnya seperti diketik.
+    let mut submit_for_voice = submit;
+    let mut start_listen = move || {
+        if *listening.peek() {
+            return;
+        }
+        listening.set(true);
+        st.voice_note.set(None);
+        spawn(async move {
+            let heard = voice::listen("id-ID").await;
+            listening.set(false);
+            match heard {
+                Ok(text) => {
+                    input.set(text);
+                    typing.set(true);
+                    submit_for_voice();
+                }
+                Err(e) => st.voice_note.set(Some(format!("Suara gagal: {e}"))),
+            }
+        });
+    };
+
+    // Saat Mode Mata dibuka, langsung dengarkan satu perintah tanpa perlu menekan 🎤.
+    let mut auto_listen = start_listen;
+    use_effect(move || auto_listen());
+
     rsx! {
         div { class: "eyes mood-{mood.class()}",
             div {
@@ -135,6 +162,12 @@ pub fn EyesView() -> Element {
                     "✕"
                 }
                 button {
+                    class: if *listening.read() { "eyes-btn on" } else { "eyes-btn" },
+                    aria_label: "Bicara lewat mikrofon",
+                    onclick: move |_| start_listen(),
+                    if *listening.read() { "…" } else { "🎤" }
+                }
+                button {
                     class: if auto { "eyes-btn on" } else { "eyes-btn" },
                     aria_label: "Suara otomatis",
                     onclick: move |_| {
@@ -152,7 +185,7 @@ pub fn EyesView() -> Element {
                     textarea {
                         rows: "1",
                         autofocus: true,
-                        placeholder: "Ketik untuk bicara dengan Sweeper…",
+                        placeholder: "Ketik atau tekan 🎤 untuk bicara dengan Sweeper…",
                         value: "{input}",
                         oninput: move |e| input.set(e.value()),
                         onkeydown: move |e| {

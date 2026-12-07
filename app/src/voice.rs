@@ -45,6 +45,48 @@ struct Spoken {
     err: String,
 }
 
+/// Dengarkan satu ucapan dari mikrofon lalu kembalikan teksnya (Web Speech API).
+/// Butuh izin mikrofon dan, di kebanyakan WebView, koneksi internet.
+pub async fn listen(lang: &str) -> Result<String, String> {
+    let script = format!(
+        r#"
+        (function(){{
+          var SR = window.SpeechRecognition || window.webkitSpeechRecognition;
+          if (!SR) {{ dioxus.send({{ok:false, err:'perintah suara tidak didukung di WebView ini'}}); return; }}
+          var done = false;
+          var map = {{'not-allowed':'izin mikrofon ditolak','service-not-allowed':'izin mikrofon ditolak','no-speech':'tidak ada suara terdeteksi','audio-capture':'mikrofon tidak ditemukan','network':'jaringan bermasalah','aborted':'dibatalkan'}};
+          var r = new SR();
+          r.lang = {lang}; r.interimResults = false; r.continuous = false; r.maxAlternatives = 1;
+          r.onresult = function(e){{
+            if (done) return; done = true;
+            var t = '';
+            for (var i = e.resultIndex; i < e.results.length; i++) {{ t += e.results[i][0].transcript; }}
+            dioxus.send({{ok:true, text:t.trim()}});
+          }};
+          r.onerror = function(e){{ if (done) return; done = true; dioxus.send({{ok:false, err: map[e.error] || e.error || 'gagal mendengar'}}); }};
+          r.onend = function(){{ if (done) return; done = true; dioxus.send({{ok:false, err:'tidak ada suara terdeteksi'}}); }};
+          try {{ r.start(); }} catch(e) {{ if (!done) {{ done = true; dioxus.send({{ok:false, err:String(e)}}); }} }}
+        }})();
+        "#,
+        lang = js(lang),
+    );
+    #[derive(Deserialize, Default)]
+    struct Heard {
+        ok: bool,
+        #[serde(default)]
+        err: String,
+        #[serde(default)]
+        text: String,
+    }
+    let mut ev = eval(&script);
+    match ev.recv::<Heard>().await {
+        Ok(h) if h.ok && !h.text.trim().is_empty() => Ok(h.text),
+        Ok(h) if h.ok => Err("tidak ada suara terdeteksi".into()),
+        Ok(h) => Err(h.err),
+        Err(e) => Err(e.to_string()),
+    }
+}
+
 /// Bacakan teks. `on_start` dipanggil lewat hasil await; fungsi selesai setelah suara berhenti.
 /// Mengembalikan pesan error bila gagal.
 pub async fn speak(cfg: &TtsConfig, voice: &Voice, text: &str) -> Result<(), String> {
@@ -54,6 +96,9 @@ pub async fn speak(cfg: &TtsConfig, voice: &Voice, text: &str) -> Result<(), Str
             r#"
             (async function(){{
               try {{
+                if (typeof window.speechSynthesis === 'undefined' || typeof window.SpeechSynthesisUtterance === 'undefined') {{
+                  dioxus.send({{ok:false, err:'suara perangkat tidak didukung di WebView ini'}}); return;
+                }}
                 var u = new SpeechSynthesisUtterance({text});
                 var want = {name};
                 if (want) {{ var f = speechSynthesis.getVoices().filter(function(v){{return v.name===want}})[0]; if (f) {{ u.voice = f; u.lang = f.lang; }} }}

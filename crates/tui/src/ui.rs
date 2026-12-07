@@ -28,9 +28,29 @@ const FOX_ART: [&str; 3] = [" /\\_/\\ ", "( o.o )", " > ^ < "];
 const SPINNER: [&str; 6] = ["·", "✢", "✳", "✶", "✻", "✽"];
 
 /// Tombol di footer: bisa diketuk (mouse/touch Termux) atau diketik.
+/// Label tanpa garis miring; perintah lengkap ada di menu yang dibuka dengan HOME.
 pub fn hints(auto: bool) -> [&'static str; 5] {
-    ["/model", "/chain", "/api", "/help", if auto { "AUTO ON" } else { "AUTO OFF" }]
+    ["model", "chain", "api", "help", if auto { "AUTO ON" } else { "AUTO OFF" }]
 }
+
+/// Menu yang dibuka dengan tombol HOME: (perintah, keterangan).
+pub const COMMANDS: [(&str, &str); 15] = [
+    ("/setup", "panel provider, model, base URL, API key"),
+    ("/model", "lihat atau ganti model sesi ini"),
+    ("/models", "ambil daftar model dari provider"),
+    ("/api", "panel API key atau simpan key langsung"),
+    ("/key", "simpan key provider cadangan"),
+    ("/agent", "lihat atau ganti agen aktif"),
+    ("/chain", "urutan auto-switch dan cooldown"),
+    ("/switch", "nyalakan atau matikan auto-switch"),
+    ("/offline", "mode air-gapped (cache model & prompt)"),
+    ("/auto", "isi rekomendasi prompt"),
+    ("/report", "tulis laporan Markdown sesi ini"),
+    ("/undo", "batalkan perubahan berkas terakhir"),
+    ("/clear", "kosongkan percakapan"),
+    ("/help", "bantuan lengkap"),
+    ("/quit", "keluar"),
+];
 /// Indeks tombol pada panel setelan.
 pub const SETUP_SAVE: usize = 4;
 pub const SETUP_CANCEL: usize = 5;
@@ -52,6 +72,9 @@ pub fn draw(f: &mut Frame, app: &App) {
     draw_footer(f, app, chunks[3]);
     if let Some(setup) = &app.setup {
         draw_setup(f, setup, app.models_fetching, area);
+    }
+    if app.menu.is_some() {
+        draw_menu(f, app, area);
     }
 }
 
@@ -139,7 +162,7 @@ fn banner_lines(app: &App, width: u16) -> Vec<Line<'static>> {
         border,
     )));
     lines.push(Line::from(Span::styled(
-        " Tulis tujuanmu, Sweeper pilih berkasnya. /help",
+        " Tulis tujuanmu, Sweeper pilih berkasnya. HOME: menu",
         Style::default().fg(MUTED),
     )));
     lines.push(Line::from(""));
@@ -379,7 +402,7 @@ fn draw_input(f: &mut Frame, app: &App, area: Rect) {
     let text_rect = Rect::new(inner.x + 2, inner.y, inner.width.saturating_sub(2), inner.height);
     if app.input.is_empty() {
         f.render_widget(
-            Paragraph::new("Tulis tugas… (/help)").style(Style::default().fg(MUTED)),
+            Paragraph::new("Tulis tugas…  ·  HOME: menu").style(Style::default().fg(MUTED)),
             text_rect,
         );
     } else {
@@ -463,6 +486,98 @@ pub fn hint_at(area: Rect, input_lines: u16, auto: bool, col: u16, row: u16) -> 
         .into_iter()
         .find(|(r, _)| col + 1 >= r.x && col <= r.x + r.width && row == r.y)
         .map(|(_, label)| label)
+}
+
+/// Panel menu perintah: kotak tengah berisi daftar perintah dan petunjuk.
+fn menu_panel(area: Rect) -> Rect {
+    let width = area.width.min(56);
+    let height = area.height.min(COMMANDS.len() as u16 + 3);
+    Rect::new(
+        area.x + area.width.saturating_sub(width) / 2,
+        area.y + area.height.saturating_sub(height) / 2,
+        width,
+        height,
+    )
+}
+
+fn menu_inner(area: Rect) -> Rect {
+    let panel = menu_panel(area);
+    Rect::new(
+        panel.x + 1,
+        panel.y + 1,
+        panel.width.saturating_sub(2),
+        panel.height.saturating_sub(2),
+    )
+}
+
+/// Kotak tiap baris perintah di menu.
+pub fn menu_item_rects(area: Rect) -> Vec<(Rect, usize)> {
+    let inner = menu_inner(area);
+    COMMANDS
+        .iter()
+        .enumerate()
+        .filter_map(|(index, _)| {
+            let y = inner.y + 1 + index as u16;
+            (y < inner.y + inner.height).then(|| (Rect::new(inner.x, y, inner.width, 1), index))
+        })
+        .collect()
+}
+
+/// Baris menu yang berada di posisi ketukan.
+pub fn menu_item_at(area: Rect, col: u16, row: u16) -> Option<usize> {
+    menu_item_rects(area)
+        .into_iter()
+        .find(|(r, _)| row == r.y && col >= r.x && col < r.x + r.width)
+        .map(|(_, index)| index)
+}
+
+/// Panel menu yang dibuka dengan HOME: daftar perintah, sorotan, dan petunjuk.
+fn draw_menu(f: &mut Frame, app: &App, area: Rect) {
+    let panel = menu_panel(area);
+    f.render_widget(Clear, panel);
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(FOX))
+        .title(Span::styled(
+            " Menu perintah ",
+            Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
+        ))
+        .style(Style::default().bg(PANEL));
+    let inner = block.inner(panel);
+    f.render_widget(block, panel);
+    f.render_widget(
+        Paragraph::new("↑↓ pilih · Enter jalankan · Esc tutup")
+            .style(Style::default().fg(MUTED).bg(PANEL)),
+        Rect::new(inner.x, inner.y, inner.width, 1),
+    );
+    let cursor = app.menu.unwrap_or(0);
+    for (rect, index) in menu_item_rects(area) {
+        let (name, desc) = COMMANDS[index];
+        let selected = index == cursor;
+        let line = Line::from(vec![
+            Span::styled(
+                if selected { " ❯ " } else { "   " },
+                Style::default().fg(FOX),
+            ),
+            Span::styled(
+                format!("{name:<10}"),
+                Style::default()
+                    .fg(if selected { TEXT } else { MUTED })
+                    .add_modifier(if selected {
+                        Modifier::BOLD
+                    } else {
+                        Modifier::empty()
+                    }),
+            ),
+            Span::styled(desc.to_string(), Style::default().fg(MUTED)),
+        ]);
+        let style = if selected {
+            Style::default().bg(ELEMENT)
+        } else {
+            Style::default().bg(PANEL)
+        };
+        f.render_widget(Paragraph::new(line).style(style), rect);
+    }
 }
 
 /// Panel setelan: kotak tengah berisi empat baris isian dan dua tombol.
@@ -764,16 +879,17 @@ mod tests {
         assert!(text.contains("auto-switch aktif"));
         assert!(text.contains("╭") && text.contains("╰"), "kotak input berbingkai");
         assert!(text.contains("Tulis tugas"));
-        for hint in ["/model", "/chain", "/api", "/help"] {
+        for hint in ["model", "chain", "api", "help"] {
             assert!(text.contains(hint), "{hint}: {text}");
         }
+        assert!(!text.contains("/model"), "footer tanpa garis miring: {text}");
         assert!(text.contains("groq/contoh"), "rute di footer: {text}");
     }
 
     #[test]
     fn footer_hides_route_on_narrow_terminal() {
         let text = screen_sized(&app(), 40, 14);
-        assert!(text.contains("/model"));
+        assert!(text.contains("model"));
         assert!(!text.contains("groq/contoh"), "{text}");
     }
 
@@ -799,6 +915,21 @@ mod tests {
         a.busy_since = Some(std::time::Instant::now());
         a.messages.push(crate::app::Message { who: "call", text: "Update(src/a.rs)".into() });
         assert!(screen(&a).contains("Mengubah…"));
+    }
+
+    #[test]
+    fn home_menu_lists_commands_without_slash_in_footer() {
+        let mut a = app();
+        a.menu = Some(0);
+        let text = screen(&a);
+        assert!(text.contains("Menu perintah"), "{text}");
+        assert!(text.contains("/models"), "{text}");
+        assert!(text.contains("/api"), "{text}");
+        assert!(text.contains("❯ /setup"), "{text}");
+        let area = Rect::new(0, 0, 80, 24);
+        let (rect, index) = menu_item_rects(area)[2];
+        assert_eq!(index, 2);
+        assert_eq!(menu_item_at(area, rect.x + 1, rect.y), Some(2));
     }
 
     #[test]

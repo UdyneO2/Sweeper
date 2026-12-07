@@ -217,6 +217,8 @@ pub struct App {
     pub ask: Option<Ask>,
     /// Panel setelan provider/model/API key yang sedang terbuka.
     pub setup: Option<Setup>,
+    /// Menu perintah yang dibuka dengan HOME; isinya indeks yang disorot.
+    pub menu: Option<usize>,
     root: PathBuf,
     data: PathBuf,
     config_file: PathBuf,
@@ -276,6 +278,7 @@ impl App {
             quit: false,
             ask: None,
             setup: None,
+            menu: None,
             root,
             backup,
             transcript: Transcript::new(),
@@ -1124,12 +1127,69 @@ impl App {
         }
     }
 
+    /// Tombol HOME: buka atau tutup menu perintah.
+    pub fn toggle_menu(&mut self) {
+        if self.ask.is_some() || self.setup.is_some() {
+            return;
+        }
+        self.menu = match self.menu {
+            Some(_) => None,
+            None => Some(0),
+        };
+        self.status = if self.menu.is_some() {
+            "menu: ↑↓ pilih, Enter jalankan, Esc tutup".into()
+        } else {
+            "siap".into()
+        };
+    }
+
+    /// Tombol saat menu perintah terbuka.
+    pub fn menu_key(&mut self, code: KeyCode) {
+        let Some(cursor) = self.menu else { return };
+        match code {
+            KeyCode::Esc => {
+                self.menu = None;
+                self.status = "siap".into();
+            }
+            KeyCode::Up | KeyCode::BackTab => {
+                self.menu = Some(cursor.saturating_sub(1));
+                self.status = "menu: ↑↓ pilih, Enter jalankan, Esc tutup".into();
+            }
+            KeyCode::Down | KeyCode::Tab => {
+                self.menu = Some((cursor + 1).min(ui::COMMANDS.len() - 1));
+                self.status = "menu: ↑↓ pilih, Enter jalankan, Esc tutup".into();
+            }
+            KeyCode::Enter => self.run_menu(cursor),
+            _ => {}
+        }
+    }
+
+    /// Menjalankan perintah yang dipilih dari menu HOME.
+    fn run_menu(&mut self, index: usize) {
+        let Some((name, _)) = ui::COMMANDS.get(index).copied() else {
+            return;
+        };
+        self.menu = None;
+        self.status = "siap".into();
+        self.command(name);
+    }
+
     /// Menangani ketukan (mouse/touch): tombol bawah atau baris panel setelan.
     pub fn tap(&mut self, area: Rect, col: u16, row: u16) {
         if self.ask.is_some() {
             if let Some(index) = ui::ask_option_at(area, col, row) {
                 self.ask_cursor = index;
                 self.choose_ask();
+            }
+            return;
+        }
+        if self.menu.is_some() {
+            match ui::menu_item_at(area, col, row) {
+                Some(index) => self.run_menu(index),
+                None => {
+                    self.menu = None;
+                    self.status = "siap".into();
+                }
             }
             return;
         }
@@ -1156,7 +1216,7 @@ impl App {
             if label.starts_with("AUTO") {
                 self.toggle_switch("");
             } else {
-                self.command(label);
+                self.command(&format!("/{label}"));
             }
         }
     }
@@ -1540,8 +1600,8 @@ mod tests {
         a.config_file = temp_config("tap");
         let hint = ui::hint_rects(area, 1, true)
             .into_iter()
-            .find(|(_, label)| *label == "/api")
-            .expect("tombol /api ada")
+            .find(|(_, label)| *label == "api")
+            .expect("tombol api ada")
             .0;
         a.tap(area, hint.x + 1, hint.y);
         assert_eq!(a.setup.as_ref().unwrap().field, SetupField::ApiKey);

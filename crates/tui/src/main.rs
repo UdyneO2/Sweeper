@@ -56,6 +56,7 @@ Di dalam TUI:
   /key <provider> <key> [model]   tambah provider cadangan
   /agent [id], /model [nama], /models, /api [key], /setup
   Di /setup: ←/→ pada Provider mengambil daftar model, ←/→ pada Model memilihnya.
+  Tekan HOME untuk membuka menu perintah (/models, /api, /chain, dan lainnya).
   Tombol AUTO ON/OFF di footer mengganti auto-switch.
   /report menulis laporan Markdown, /undo mengembalikan perubahan berkas terakhir.
 
@@ -282,6 +283,10 @@ fn handle_key(app: &mut App, key: KeyEvent) {
         app.setup_key(key.code);
         return;
     }
+    if app.menu.is_some() {
+        app.menu_key(key.code);
+        return;
+    }
     match key.code {
         KeyCode::Esc => app.quit = true,
         KeyCode::Enter => {
@@ -335,7 +340,7 @@ fn handle_key(app: &mut App, key: KeyEvent) {
             };
         }
         KeyCode::End => app.scroll = u16::MAX,
-        KeyCode::Home => app.scroll = 0,
+        KeyCode::Home => app.toggle_menu(),
         KeyCode::Char(c) => app.input_insert(c),
         _ => {}
     }
